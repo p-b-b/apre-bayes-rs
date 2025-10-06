@@ -61,8 +61,9 @@
 //     print(features)
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
+    hash::{Hash, RandomState},
     str::FromStr,
     vec,
 };
@@ -83,6 +84,15 @@ impl FromStr for Category {
             "N" => Ok(Category::N),
             "P" => Ok(Category::P),
             _ => Err("Invalid category".to_owned()),
+        }
+    }
+}
+
+impl From<Category> for usize {
+    fn from(val: Category) -> Self {
+        match val {
+            Category::N => 0,
+            Category::P => 1,
         }
     }
 }
@@ -158,100 +168,191 @@ macro_rules! index_values {
         {
             const COUNT: usize = [$($x),+].len();
             let res: Vec<[_; COUNT]> = $a.iter().map(|obs| [$(
-                obs.$x,
+                obs.$x.clone(),
             )+]).collect();
             res
         }
     };
 }
 
-// macro_rules! index_values2 {
-//     ($a:expr, $b:expr) => {
-//         {
-//             const COUNT: usize = [$($x),+].len();
-
-//             let res: Vec<[_; COUNT]> = $a.iter().map(|obs| [$(
-//                 obs.$x,
-//             )+]).collect();
-//             res
-//         }
-//     };
-// }
+trait Probability {}
 
 pub enum VarSet<const T: usize> {
-    Normal([f64; T], [[f64; T]; T]),
-    Categorical(Vec<BTreeMap<usize, usize>>, Vec<usize>),
+    Normal {
+        mean: Vec<[f64; T]>,
+        covariances: Vec<[[f64; T]; T]>,
+        output_ids: BTreeSet<usize>,
+    },
+    Categorical {
+        value_ids: Vec<BTreeMap<usize, usize>>,
+        counts: Vec<usize>,
+    },
+}
+
+fn vec_to_set<T>(vec: Vec<T>) -> HashSet<T>
+where
+    T: Eq + Hash,
+{
+    HashSet::from_iter(vec)
+}
+
+fn get_strides(value_ids: &Vec<BTreeMap<usize, usize>>) -> Vec<usize> {
+    value_ids
+        .iter()
+        .scan(1, |acc, set| {
+            let res = Some(*acc);
+            *acc *= set.len();
+            res
+        })
+        .collect()
 }
 
 impl<const T: usize> VarSet<T> {
-    fn new_categorical(observations: Vec<[usize; T]>) -> Self {
+    fn new_categorical(observations: Vec<[usize; T]>, outputs: Vec<usize>) -> Self {
         // let observations = index_values!(observations, [2, 3]);
         // let mut value_maps: Vec<HashMap<usize, usize>> = Vec::with_capacity(T);
-        let mut value_maps: Vec<BTreeMap<usize, usize>> = Vec::with_capacity(T);
-        for _ in 0..T {
-            value_maps.push(BTreeMap::new());
+        let mut value_ids: Vec<BTreeMap<usize, usize>> = Vec::with_capacity(T + 1);
+        for _ in 0..T + 1 {
+            value_ids.push(BTreeMap::new());
         }
 
-        for obs in observations.iter() {
-            for (i, v) in obs.iter().enumerate() {
-                let count = value_maps[i].len();
-                value_maps[i].insert(*v, count);
+        for (obs, out) in observations.iter().zip(outputs.iter()) {
+            for (i, v) in obs.iter().chain([*out].iter()).enumerate() {
+                value_ids[i].insert(*v, 0);
             }
         }
 
-        for i in 0..T {
-            for (j, (_, value)) in value_maps[i].iter_mut().enumerate() {
+        for i in 0..T + 1 {
+            for (j, (_, value)) in value_ids[i].iter_mut().enumerate() {
                 // s[j].insert(*key, j);
                 *value = j;
             }
         }
 
-        let total_values: usize = value_maps.iter().map(BTreeMap::len).product();
+        let total_values: usize = value_ids.iter().map(BTreeMap::len).product();
         let mut counts: Vec<usize> = vec![0; total_values];
+        let strides: Vec<usize> = get_strides(&value_ids);
 
-        for obs in observations.iter() {
+        for (obs, out) in observations.iter().zip(outputs.iter()) {
             let mut index = 0;
-            let mut stride = 1;
-            for (i, k) in obs.iter().enumerate() {
-                let id = value_maps[i].get(k).unwrap();
-                index += id * stride;
-                stride *= value_maps[i].len();
+            for (i, k) in obs.iter().chain([*out].iter()).enumerate() {
+                let id = value_ids[i].get(k).unwrap();
+                index += id * strides[i];
             }
 
             counts[index] += 1;
         }
 
-        VarSet::Categorical(value_maps, counts)
+        VarSet::Categorical { value_ids, counts }
     }
 
-    fn new_normal(values: Vec<[f64; T]>) -> Self {
-        let count = values.len();
+    fn new_normal(observations: Vec<[f64; T]>, outputs: Vec<usize>) -> Self {
+        let num_obs = observations.len();
+        let output_ids: BTreeSet<usize> = BTreeSet::from_iter(outputs.clone());
+        let num_classes = output_ids.len();
 
-        let mut mean: [f64; T] = [0.; T];
-        let mut covariances: [[f64; T]; T] = [[0.; T]; T];
+        let mut mean: Vec<[f64; T]> = vec![[0.; T]; num_classes];
+        let mut covariances: Vec<[[f64; T]; T]> = vec![[[0.; T]; T]; num_classes];
 
-        for i in 0..count {
+        for i in 0..num_obs {
+            let obs = observations[i];
+            let out = outputs[i];
+
             for j in 0..T {
-                mean[j] += values[i][j];
+                mean[out][j] += obs[j];
 
-                for k in 1..T {
-                    covariances[j][k] += values[i][j] * values[i][k];
+                // technically we could compute only one triangular half the
+                // Cov matrix, since it is symmetrical, by replacing
+                // 0..T with j..T, but that was omitted for clarity
+                for k in 0..T {
+                    covariances[out][j][k] += obs[j] * obs[k];
                 }
             }
         }
 
-        for j in 0..T {
-            mean[j] /= count as f64;
+        for out in 0..num_classes {
+            for j in 0..T {
+                mean[out][j] /= num_obs as f64;
+            }
 
-            for k in 1..T {
-                covariances[j][k] /= count as f64;
-                covariances[j][k] -= mean[j] * mean[k];
+            for j in 0..T {
+                for k in 0..T {
+                    covariances[out][j][k] /= num_obs as f64;
+                    covariances[out][j][k] -= mean[out][j] * mean[out][k];
+                }
             }
         }
 
-        // valid_values: [Vec<usize>; T],
-        // ocurrences: Vec<usize>,
-        VarSet::Normal(mean, covariances)
+        VarSet::Normal {
+            mean,
+            covariances,
+            output_ids,
+        }
+    }
+
+    fn print(&self) {
+        match self {
+            VarSet::Normal {
+                mean,
+                covariances,
+                output_ids,
+            } => {
+                for (i, out) in output_ids.iter().enumerate() {
+                    println!("{out}:");
+
+                    let mean_str = mean[i].map(|e| format!("{:+.3}", e)).join(" ");
+                    println!("mean = ({})", mean_str);
+
+                    let cov_str = covariances[i]
+                        .map(|row| {
+                            row.map(|e| format!("{:+.3}", e)).join(" ")
+                        })
+                        .join("\n");
+                    println!("cov = \n[{}]", cov_str.replace("\n", "\n "));
+                }
+            }
+            VarSet::Categorical { value_ids, counts } => {
+                let strides: Vec<usize> = get_strides(value_ids);
+
+                fn print_sub(
+                    mut sequence: Vec<usize>,
+                    strides: &Vec<usize>,
+                    value_ids: &Vec<BTreeMap<usize, usize>>,
+                    counts: &Vec<usize>,
+                ) -> Vec<usize> {
+                    let depth = sequence.len();
+
+                    if depth == value_ids.len() {
+                        let entry_id = sequence
+                            .iter()
+                            .zip(strides.iter())
+                            .fold(0, |acc, (id, str)| acc + id * str);
+
+                        println!("{}", counts[entry_id]);
+
+                        return sequence;
+                    }
+
+                    for (i, (key, _)) in value_ids[depth].iter().enumerate() {
+                        let ender = if depth == value_ids.len() - 1 {
+                            ": "
+                        } else {
+                            ", \n"
+                        };
+
+                        print!("{}{}{}", "  ".repeat(depth), key, ender);
+
+                        sequence.push(i);
+                        sequence = print_sub(sequence, strides, value_ids, counts);
+                        sequence.pop();
+                    }
+
+                    sequence
+                }
+
+                print_sub(vec![], &strides, value_ids, counts);
+            }
+        }
     }
 }
 
@@ -283,16 +384,31 @@ fn main() {
         );
     }
 
-    let group_1_2 = VarSet::new_normal(index_values!(observations, [0, 1]));
-    let group_3_4 = VarSet::new_categorical(index_values!(observations, [2, 3]));
-    let group_5 = VarSet::new_categorical(index_values!(observations, [4]));
+    let outputs: Vec<usize> = index_values!(observations, [5])
+        .iter()
+        .map(|a| a[0].clone().into())
+        .collect();
 
-    for grp in va {
-        match grp {
-            VarSet::Normal(_, _) => todo!(),
-            VarSet::Categorical(btree_maps, items) => todo!(),
-        }
-    }
+    let group_1_2 = VarSet::new_normal(index_values!(observations, [0, 1]), outputs.clone());
+    let group_3_4 = VarSet::new_categorical(index_values!(observations, [2, 3]), outputs.clone());
+    let group_5 = VarSet::new_categorical(index_values!(observations, [4]), outputs.clone());
+
+    // fn aa<const T: usize>(grp: VarSet<T>) {
+    //     match grp {
+    //         VarSet::Normal { mean, covariances } => {
+    //             println!("{:#?}", mean);
+    //             println!("{:#?}", covariances);
+    //         }
+    //         VarSet::Categorical { value_ids, counts } => {
+    //             println!("{:#?}", counts);
+    //         }
+    //     }
+    // }
+
+    // group_1_2.print();
+    group_1_2.print();
+    group_3_4.print();
+    group_5.print();
 
     // let a = gen_expr!(32);
 
