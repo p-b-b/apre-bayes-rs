@@ -86,14 +86,16 @@ where
         }
 
         for out in 0..num_classes {
+            let n = output_counts[out] as f64;
+
             for j in 0..T {
-                mean[out][j] /= output_counts[out] as f64;
+                mean[out][j] /= n;
             }
 
             for j in 0..T {
                 for k in 0..T {
-                    covariances[out][(j, k)] /= output_counts[out] as f64;
-                    covariances[out][(j, k)] -= mean[out][j] * mean[out][k];
+                    covariances[out][(j, k)] =
+                        (covariances[out][(j, k)] - mean[out][j] * mean[out][k] * n) / (n - 1.);
                 }
             }
         }
