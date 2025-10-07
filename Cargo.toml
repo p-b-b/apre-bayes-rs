@@ -5,3 +5,4 @@ edition = "2024"
 
 [dependencies]
 crabtime = "1.1.3"
+nalgebra = "0.34.1"
